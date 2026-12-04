@@ -619,7 +619,7 @@ private fun VolumeControlCard(
     }
 }
 
-private fun formatTimeMmSs(seconds: Long): String {
+internal fun formatTimeMmSs(seconds: Long): String {
     val safeSec = seconds.coerceAtLeast(0L)
     val mins = safeSec / 60L
     val secs = safeSec % 60L

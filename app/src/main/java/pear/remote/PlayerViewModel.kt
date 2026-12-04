@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+internal fun sanitizePortInput(rawPort: String): String = rawPort.filter { it.isDigit() }.take(5)
+
 data class PlayerUiState(
     val ipInput: String = "",
     val portInput: String = "26538",
@@ -86,7 +88,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onPortChanged(newPort: String) {
-        val filtered = newPort.filter { it.isDigit() }.take(5)
+        val filtered = sanitizePortInput(newPort)
         _uiState.update { it.copy(portInput = filtered) }
     }
 

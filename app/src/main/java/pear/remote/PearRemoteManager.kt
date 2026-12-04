@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.os.Build
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import com.google.gson.JsonParseException
 import com.google.gson.JsonParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,109 @@ data class RemoteSongData(
     val totalDurationSec: Long? = null,
     val wsConnected: Boolean? = null
 )
+
+internal fun extractAccessToken(bodyStr: String): String? {
+    if (bodyStr.isBlank()) return null
+    return try {
+        val jsonObj = JsonParser.parseString(bodyStr).asJsonObject
+        jsonObj.get("accessToken")?.takeIf { !it.isJsonNull }?.asString
+            ?: jsonObj.get("token")?.takeIf { !it.isJsonNull }?.asString
+    } catch (_: JsonParseException) {
+        null
+    } catch (_: IllegalStateException) {
+        null
+    } catch (_: UnsupportedOperationException) {
+        null
+    }
+}
+
+internal fun extractSongObject(obj: JsonObject): RemoteSongData {
+    val title = obj.get("title")?.takeIf { !it.isJsonNull }?.asString
+    val artist = obj.get("artist")?.takeIf { !it.isJsonNull }?.asString
+    val imageSrc = obj.get("imageSrc")?.takeIf { !it.isJsonNull }?.asString
+        ?: obj.get("coverUrl")?.takeIf { !it.isJsonNull }?.asString
+    val duration = obj.get("songDuration")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
+        ?: obj.get("duration")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
+    val progress = obj.get("elapsedSeconds")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
+        ?: obj.get("progress")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
+        ?: obj.get("position")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
+    val isPaused = obj.get("isPaused")?.takeIf { !it.isJsonNull }?.asBoolean
+    val isPlayingDirect = obj.get("isPlaying")?.takeIf { !it.isJsonNull }?.asBoolean
+    val volume = obj.get("volume")?.takeIf { !it.isJsonNull }?.asFloat
+
+    return RemoteSongData(
+        title = title,
+        artist = artist,
+        coverUrl = imageSrc,
+        isPlaying = isPlayingDirect ?: isPaused?.let { !it },
+        volume = volume?.coerceIn(0f, 100f),
+        currentProgressSec = progress,
+        totalDurationSec = duration
+    )
+}
+
+internal fun parseSongJson(rawJson: String): RemoteSongData? {
+    return try {
+        extractSongObject(JsonParser.parseString(rawJson).asJsonObject)
+    } catch (_: JsonParseException) {
+        null
+    } catch (_: IllegalStateException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: UnsupportedOperationException) {
+        null
+    }
+}
+
+internal fun parseWebSocketMessage(rawJson: String): RemoteSongData? {
+    return try {
+        val root = JsonParser.parseString(rawJson).asJsonObject
+        val type = root.get("type")?.takeIf { !it.isJsonNull }?.asString
+
+        when (type) {
+            "PLAYER_INFO", "VIDEO_CHANGED" -> {
+                val songObj = root.getAsJsonObject("song")
+                val position = root.get("position")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
+                val volume = root.get("volume")?.takeIf { !it.isJsonNull }?.asFloat
+                val isPlayingRoot = root.get("isPlaying")?.takeIf { !it.isJsonNull }?.asBoolean
+                if (songObj != null) {
+                    val parsed = extractSongObject(songObj)
+                    parsed.copy(
+                        isPlaying = isPlayingRoot ?: parsed.isPlaying,
+                        currentProgressSec = position ?: parsed.currentProgressSec ?: 0L,
+                        volume = volume?.coerceIn(0f, 100f) ?: parsed.volume
+                    )
+                } else {
+                    RemoteSongData(
+                        isPlaying = isPlayingRoot,
+                        currentProgressSec = position,
+                        volume = volume?.coerceIn(0f, 100f)
+                    )
+                }
+            }
+            "PLAYER_STATE_CHANGED" -> RemoteSongData(
+                isPlaying = root.get("isPlaying")?.takeIf { !it.isJsonNull }?.asBoolean,
+                currentProgressSec = root.get("position")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
+            )
+            "POSITION_CHANGED" -> root.get("position")?.takeIf { !it.isJsonNull }
+                ?.asDouble?.toLong()?.let { RemoteSongData(currentProgressSec = it) }
+            "VOLUME_CHANGED" -> root.get("volume")?.takeIf { !it.isJsonNull }
+                ?.asFloat?.let { RemoteSongData(volume = it.coerceIn(0f, 100f)) }
+            else -> parseSongJson(rawJson)
+        }
+    } catch (_: JsonParseException) {
+        null
+    } catch (_: IllegalStateException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    } catch (_: UnsupportedOperationException) {
+        null
+    } catch (_: ClassCastException) {
+        null
+    }
+}
 
 class PearRemoteManager(
     context: Context,
@@ -201,17 +305,6 @@ class PearRemoteManager(
         } catch (e: Exception) {
             onConnectionStatusChanged(false, "Ошибка подключения: сервер недоступен")
             Result.failure(e)
-        }
-    }
-
-    private fun extractAccessToken(bodyStr: String): String? {
-        if (bodyStr.isBlank()) return null
-        return try {
-            val jsonObj = JsonParser.parseString(bodyStr).asJsonObject
-            jsonObj.get("accessToken")?.takeIf { !it.isJsonNull }?.asString
-                ?: jsonObj.get("token")?.takeIf { !it.isJsonNull }?.asString
-        } catch (e: Exception) {
-            null
         }
     }
 
@@ -434,110 +527,11 @@ class PearRemoteManager(
     }
 
     private fun parseAndDispatchWebSocketMessage(rawJson: String) {
-        try {
-            val root = JsonParser.parseString(rawJson).asJsonObject
-            val type = root.get("type")?.takeIf { !it.isJsonNull }?.asString
-
-            when (type) {
-                "PLAYER_INFO", "VIDEO_CHANGED" -> {
-                    val songObj = root.getAsJsonObject("song")
-                    val position = root.get("position")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-                    val volume = root.get("volume")?.takeIf { !it.isJsonNull }?.asFloat
-                    val isPlayingRoot = root.get("isPlaying")?.takeIf { !it.isJsonNull }?.asBoolean
-
-                    if (songObj != null) {
-                        val parsed = extractSongObject(songObj)
-                        onStateUpdate(
-                            parsed.copy(
-                                isPlaying = isPlayingRoot ?: parsed.isPlaying,
-                                currentProgressSec = position ?: parsed.currentProgressSec ?: 0L,
-                                volume = volume?.coerceIn(0f, 100f) ?: parsed.volume
-                            )
-                        )
-                    } else {
-                        onStateUpdate(
-                            RemoteSongData(
-                                isPlaying = isPlayingRoot,
-                                currentProgressSec = position,
-                                volume = volume?.coerceIn(0f, 100f)
-                            )
-                        )
-                    }
-                }
-
-                "PLAYER_STATE_CHANGED" -> {
-                    val isPlaying = root.get("isPlaying")?.takeIf { !it.isJsonNull }?.asBoolean
-                    val position = root.get("position")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-                    onStateUpdate(
-                        RemoteSongData(
-                            isPlaying = isPlaying,
-                            currentProgressSec = position
-                        )
-                    )
-                }
-
-                "POSITION_CHANGED" -> {
-                    val position = root.get("position")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-                    if (position != null) {
-                        onStateUpdate(RemoteSongData(currentProgressSec = position))
-                    }
-                }
-
-                "VOLUME_CHANGED" -> {
-                    val volume = root.get("volume")?.takeIf { !it.isJsonNull }?.asFloat
-                    if (volume != null) {
-                        onStateUpdate(RemoteSongData(volume = volume.coerceIn(0f, 100f)))
-                    }
-                }
-
-                else -> {
-                    // Fallback if a custom WS message sends song fields directly
-                    parseAndDispatchSongJson(rawJson)
-                }
-            }
-        } catch (_: Exception) {
-        }
+        parseWebSocketMessage(rawJson)?.let(onStateUpdate)
     }
 
     private fun parseAndDispatchSongJson(rawJson: String) {
-        try {
-            val obj = JsonParser.parseString(rawJson).asJsonObject
-            val data = extractSongObject(obj)
-            onStateUpdate(data)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun extractSongObject(obj: JsonObject): RemoteSongData {
-        val title = obj.get("title")?.takeIf { !it.isJsonNull }?.asString
-        val artist = obj.get("artist")?.takeIf { !it.isJsonNull }?.asString
-        val imageSrc = obj.get("imageSrc")?.takeIf { !it.isJsonNull }?.asString
-            ?: obj.get("coverUrl")?.takeIf { !it.isJsonNull }?.asString
-
-        // Support both `songDuration` (Pear Desktop schema) and `duration`
-        val duration = obj.get("songDuration")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-            ?: obj.get("duration")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-
-        // Support both `elapsedSeconds` (Pear Desktop schema) and `progress` / `position`
-        val progress = obj.get("elapsedSeconds")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-            ?: obj.get("progress")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-            ?: obj.get("position")?.takeIf { !it.isJsonNull }?.asDouble?.toLong()
-
-        val isPaused = obj.get("isPaused")?.takeIf { !it.isJsonNull }?.asBoolean
-        val isPlayingDirect = obj.get("isPlaying")?.takeIf { !it.isJsonNull }?.asBoolean
-        val isPlaying = isPlayingDirect ?: isPaused?.let { !it }
-
-        val volume = obj.get("volume")?.takeIf { !it.isJsonNull }?.asFloat
-
-        return RemoteSongData(
-            title = title,
-            artist = artist,
-            coverUrl = imageSrc,
-            isPlaying = isPlaying,
-            volume = volume?.coerceIn(0f, 100f),
-            currentProgressSec = progress,
-            totalDurationSec = duration
-        )
+        parseSongJson(rawJson)?.let(onStateUpdate)
     }
 
     fun disconnect() {
